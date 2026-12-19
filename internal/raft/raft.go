@@ -283,6 +283,9 @@ func (r *Raft) Propose(data []byte) (index, term uint64, isLeader bool) {
 		return 0, 0, false
 	}
 	index, term = e.Index, r.currentTerm
+	// On a single-node cluster this commits immediately (self is a majority);
+	// on a multi-node cluster it's a no-op until peers replicate.
+	r.maybeAdvanceCommitLocked()
 	r.mu.Unlock()
 
 	go r.replicateToAll()
@@ -424,6 +427,7 @@ func (r *Raft) becomeLeaderLocked() {
 	if _, err := r.log.Append(r.currentTerm, raftlog.EntryNoop, nil); err != nil {
 		fmt.Printf("raft %d: leader no-op: %v\n", r.id, err)
 	}
+	r.maybeAdvanceCommitLocked() // single-node: commit the no-op immediately
 	r.notifyStateLocked()
 }
 
@@ -468,6 +472,18 @@ func (r *Raft) startElection() {
 		count int
 	}
 	votes.count = 1
+
+	// Single-node cluster (self-vote is already a majority): win now, since no
+	// peer replies will ever arrive to trigger the win check below.
+	if votes.count >= r.majority() {
+		r.mu.Lock()
+		if r.state == Candidate && r.currentTerm == term {
+			r.becomeLeaderLocked()
+			go r.replicateToAll()
+		}
+		r.mu.Unlock()
+		return
+	}
 
 	for _, peer := range peers {
 		go func(peer NodeID) {
