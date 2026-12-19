@@ -1,12 +1,18 @@
 // Command scheduler owns the monitor list. On each monitor's interval it
-// publishes a "check this" job to NATS; it does no checking itself. This is the
-// half of the v1 monitor that decided *what* to check.
+// publishes a "check this" job — to the durable Raft queue (internal/qnode) when
+// QUEUE_NODES is set, otherwise to NATS. It does no checking itself.
+//
+// QUEUE_NODES, when set, is "id@host:port,..." of the queue cluster's client
+// addresses. Leaving it unset keeps the original NATS behaviour, so an existing
+// deployment is unchanged until it's configured.
 package main
 
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log"
+	"os"
 	"os/signal"
 	"syscall"
 	"time"
@@ -17,8 +23,12 @@ import (
 	"github.com/saimuu1/uptime-monitor/internal/env"
 	"github.com/saimuu1/uptime-monitor/internal/message"
 	"github.com/saimuu1/uptime-monitor/internal/metrics"
+	"github.com/saimuu1/uptime-monitor/internal/qnode"
 	"github.com/saimuu1/uptime-monitor/internal/store"
 )
+
+// publisher sends one check job to wherever the checkers read from.
+type publisher func(message.CheckJob)
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -30,11 +40,7 @@ func main() {
 	}
 	defer st.Close()
 
-	nc, err := nats.Connect(env.NatsURL(), nats.Name("scheduler"))
-	if err != nil {
-		log.Fatalf("nats: %v", err)
-	}
-	defer nc.Drain()
+	pub := buildPublisher(ctx)
 
 	// Seed monitors from config (source of truth on start), then read them back.
 	// A missing config is tolerated so you can also run from what's in the DB.
@@ -50,11 +56,56 @@ func main() {
 
 	go metrics.Serve(ctx, env.MetricsAddr())
 
-	// Reconcile the monitor list on a timer so sites added/removed via the web
-	// form (or config) start/stop being watched without a restart.
 	log.Printf("scheduler up; reconciling every %s", reconcileInterval)
-	reconcile(ctx, st, nc)
+	reconcile(ctx, st, pub)
 	log.Print("scheduler shutdown complete")
+}
+
+// buildPublisher returns a queue publisher when QUEUE_NODES is set, else a NATS
+// publisher (the default, so the existing deployment is unchanged).
+func buildPublisher(ctx context.Context) publisher {
+	if nodesEnv := os.Getenv("QUEUE_NODES"); nodesEnv != "" {
+		addrs, err := qnode.ParseNodeAddrs(nodesEnv)
+		if err != nil {
+			log.Fatalf("QUEUE_NODES: %v", err)
+		}
+		client := qnode.NewClient(addrs)
+		context.AfterFunc(ctx, client.Close)
+		log.Printf("scheduler: enqueueing jobs to the raft queue (%d nodes)", len(addrs))
+		return func(job message.CheckJob) {
+			payload, err := json.Marshal(job)
+			if err != nil {
+				log.Printf("[%s] marshal job: %v", job.Name, err)
+				return
+			}
+			// A stable id per scheduled check (idempotent enqueue dedups a
+			// double-fire within the same second).
+			id := fmt.Sprintf("%d:%d", job.MonitorID, time.Now().Unix())
+			if err := client.Enqueue(id, payload); err != nil {
+				log.Printf("[%s] enqueue: %v", job.Name, err)
+				return
+			}
+			metrics.JobsPublished.Inc()
+		}
+	}
+
+	nc, err := nats.Connect(env.NatsURL(), nats.Name("scheduler"))
+	if err != nil {
+		log.Fatalf("nats: %v", err)
+	}
+	context.AfterFunc(ctx, func() { nc.Drain() })
+	return func(job message.CheckJob) {
+		payload, err := json.Marshal(job)
+		if err != nil {
+			log.Printf("[%s] marshal job: %v", job.Name, err)
+			return
+		}
+		if err := nc.Publish(message.SubjectCheckRequest, payload); err != nil {
+			log.Printf("[%s] publish: %v", job.Name, err)
+			return
+		}
+		metrics.JobsPublished.Inc()
+	}
 }
 
 const reconcileInterval = 15 * time.Second
@@ -76,12 +127,12 @@ func (a active) changed(m store.Monitor) bool {
 // reconcile loops until ctx is done, keeping a publish loop running per enabled
 // monitor: it starts loops for new monitors, restarts ones whose config
 // changed, and stops loops for monitors that were removed or disabled.
-func reconcile(ctx context.Context, st *store.Store, nc *nats.Conn) {
+func reconcile(ctx context.Context, st *store.Store, pub publisher) {
 	running := map[int64]active{}
 	start := func(m store.Monitor) {
 		loopCtx, cancel := context.WithCancel(ctx)
 		running[m.ID] = active{cancel: cancel, monitor: m}
-		go publishLoop(loopCtx, nc, m)
+		go publishLoop(loopCtx, pub, m)
 	}
 
 	syncOnce := func() {
@@ -123,7 +174,7 @@ func reconcile(ctx context.Context, st *store.Store, nc *nats.Conn) {
 	}
 }
 
-func publishLoop(ctx context.Context, nc *nats.Conn, m store.Monitor) {
+func publishLoop(ctx context.Context, pub publisher, m store.Monitor) {
 	job := message.CheckJob{
 		MonitorID:       m.ID,
 		Name:            m.Name,
@@ -134,30 +185,17 @@ func publishLoop(ctx context.Context, nc *nats.Conn, m store.Monitor) {
 		ExpectedKeyword: m.ExpectedKeyword,
 		SlowThresholdMs: m.SlowThresholdMs,
 	}
-	payload, err := json.Marshal(job)
-	if err != nil {
-		log.Printf("[%s] marshal job: %v", m.Name, err)
-		return
-	}
-
-	publish := func() {
-		if err := nc.Publish(message.SubjectCheckRequest, payload); err != nil {
-			log.Printf("[%s] publish: %v", m.Name, err)
-			return
-		}
-		metrics.JobsPublished.Inc()
-	}
 
 	ticker := time.NewTicker(time.Duration(m.IntervalSeconds) * time.Second)
 	defer ticker.Stop()
 
-	publish() // fire once immediately, then on every tick
+	pub(job) // fire once immediately, then on every tick
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			publish()
+			pub(job)
 		}
 	}
 }

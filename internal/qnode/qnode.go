@@ -9,6 +9,8 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -17,6 +19,30 @@ import (
 	"github.com/saimuu1/uptime-monitor/internal/raftqueue"
 	"github.com/saimuu1/uptime-monitor/internal/rafttcp"
 )
+
+// ParseNodeAddrs parses "id@host:port,id@host:port,..." into a map. Empty input
+// yields an empty map (a valid single-node cluster). Used by cmd/qnode and by
+// the scheduler/checker to find the queue cluster.
+func ParseNodeAddrs(s string) (map[raft.NodeID]string, error) {
+	out := map[raft.NodeID]string{}
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return out, nil
+	}
+	for _, part := range strings.Split(s, ",") {
+		part = strings.TrimSpace(part)
+		at := strings.IndexByte(part, '@')
+		if at <= 0 || at == len(part)-1 {
+			return nil, fmt.Errorf("qnode: bad node %q (want id@host:port)", part)
+		}
+		id, err := strconv.ParseUint(part[:at], 10, 64)
+		if err != nil || id == 0 {
+			return nil, fmt.Errorf("qnode: bad id in %q", part)
+		}
+		out[raft.NodeID(id)] = part[at+1:]
+	}
+	return out, nil
+}
 
 // Config describes one node in the cluster.
 type Config struct {

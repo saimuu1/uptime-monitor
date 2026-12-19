@@ -33,6 +33,7 @@ type CheckJob struct {
 // time it happened to process the message).
 type CheckResult struct {
 	MonitorID       int64     `json:"monitor_id"`
+	JobID           string    `json:"job_id,omitempty"` // queue job id (empty under NATS); lets the evaluator dedup at-least-once duplicates
 	Name            string    `json:"name"`
 	URL             string    `json:"url"` // echoed back so alerts can name the site
 	Region          string    `json:"region"`
