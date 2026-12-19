@@ -316,6 +316,19 @@ func (s *Store) AlertRecipients(ctx context.Context, monitorID int64) ([]string,
 	return nil, nil
 }
 
+// ClaimJob records that a queue job's result is being processed, returning
+// claimed=true only the first time. A false means the job was already processed
+// — an at-least-once duplicate from the durable queue — and the caller should
+// skip it. Jobs with an empty id (e.g. under NATS) don't use this.
+func (s *Store) ClaimJob(ctx context.Context, jobID string) (bool, error) {
+	tag, err := s.pool.Exec(ctx,
+		`INSERT INTO processed_jobs (job_id) VALUES ($1) ON CONFLICT DO NOTHING`, jobID)
+	if err != nil {
+		return false, fmt.Errorf("claim job: %w", err)
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
 // InsertCheck records one check result in the time-series hypertable at the
 // time the check actually ran.
 func (s *Store) InsertCheck(ctx context.Context, monitorID int64, region string, at time.Time, r check.Result) error {

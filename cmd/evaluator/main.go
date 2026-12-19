@@ -156,6 +156,19 @@ func (e *evaluator) handleResult(ctx context.Context, data []byte) {
 		return
 	}
 
+	// Deduplicate at-least-once duplicates from the durable queue: the first
+	// delivery of a job claims it; a later duplicate finds it already claimed and
+	// is skipped entirely (so it isn't stored or counted twice). Empty JobID
+	// (the NATS path) skips the check.
+	if r.JobID != "" {
+		claimed, err := e.st.ClaimJob(ctx, r.JobID)
+		if err != nil {
+			log.Printf("[%s] claim job: %v", r.Name, err)
+		} else if !claimed {
+			return
+		}
+	}
+
 	// Persist the raw check at the time it actually ran (outside the lock).
 	if err := e.st.InsertCheck(ctx, r.MonitorID, r.Region, r.CheckedAt, check.Result{
 		Up:         r.Up,
