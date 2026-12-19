@@ -2,11 +2,13 @@
 // (internal/qnode). A cluster is several qnodes pointed at each other's
 // addresses. Configuration comes from the environment:
 //
-//	QNODE_ID      this node's id (a positive integer), e.g. 1
-//	QNODE_LISTEN  host:port this node listens on, e.g. 0.0.0.0:7001
-//	QNODE_PEERS   comma-separated "id@host:port" for every OTHER node,
-//	              e.g. 2@node2:7001,3@node3:7001  (empty = single node)
-//	QNODE_DATA    data directory for the raft log/state (default ./qnode-data-<id>)
+//	QNODE_ID            this node's id (a positive integer), e.g. 1
+//	QNODE_LISTEN        host:port for raft peer traffic, e.g. 0.0.0.0:7001
+//	QNODE_CLIENT_LISTEN host:port for external queue clients, e.g. 0.0.0.0:8001
+//	                    (optional; omit to run with no client port)
+//	QNODE_PEERS         comma-separated "id@host:port" for every OTHER node,
+//	                    e.g. 2@node2:7001,3@node3:7001  (empty = single node)
+//	QNODE_DATA          data directory for the raft log/state (default ./qnode-data-<id>)
 //
 // It logs its role periodically and shuts down cleanly on SIGINT/SIGTERM.
 package main
@@ -50,19 +52,29 @@ func main() {
 		log.Fatalf("listen on %s: %v", listen, err)
 	}
 
+	var clientLn net.Listener
+	if clientAddr := os.Getenv("QNODE_CLIENT_LISTEN"); clientAddr != "" {
+		clientLn, err = net.Listen("tcp", clientAddr)
+		if err != nil {
+			log.Fatalf("client listen on %s: %v", clientAddr, err)
+		}
+	}
+
 	node, err := qnode.Start(qnode.Config{
-		ID:           raft.NodeID(id),
-		Peers:        peers,
-		Listener:     ln,
-		DataDir:      dataDir,
-		LeaseDur:     30 * time.Second,
-		TickInterval: 2 * time.Second,
-		Raft:         raft.DefaultConfig(),
+		ID:             raft.NodeID(id),
+		Peers:          peers,
+		Listener:       ln,
+		ClientListener: clientLn,
+		DataDir:        dataDir,
+		LeaseDur:       30 * time.Second,
+		TickInterval:   2 * time.Second,
+		Raft:           raft.DefaultConfig(),
 	})
 	if err != nil {
 		log.Fatalf("start node: %v", err)
 	}
-	log.Printf("qnode %d up: listen=%s peers=%d data=%s", id, listen, len(peers), dataDir)
+	log.Printf("qnode %d up: listen=%s client=%s peers=%d data=%s",
+		id, listen, os.Getenv("QNODE_CLIENT_LISTEN"), len(peers), dataDir)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()

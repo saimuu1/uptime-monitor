@@ -1,0 +1,75 @@
+# Opt-in overlay: run the durable Raft work queue (3 qnode nodes) and point the
+# scheduler + checkers at it instead of NATS for the JOB path. NATS stays for the
+# results path (checker -> evaluator) until Goal 2.
+#
+# Use it alongside the base compose:
+#   docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.queue.yml up -d --build
+#
+# Without this file the stack runs on NATS exactly as before. Each qnode exposes
+# 7001 for raft peer traffic and 8001 for queue clients, and keeps its raft log
+# on a named volume so the queue survives restarts.
+
+x-qnode-build: &qnode-build
+  context: ..
+  dockerfile: deploy/Dockerfile
+  args:
+    SERVICE: qnode
+
+services:
+  qnode1:
+    build: *qnode-build
+    container_name: uptime-qnode1
+    restart: unless-stopped
+    environment:
+      QNODE_ID: "1"
+      QNODE_LISTEN: "0.0.0.0:7001"
+      QNODE_CLIENT_LISTEN: "0.0.0.0:8001"
+      QNODE_PEERS: "2@qnode2:7001,3@qnode3:7001"
+      QNODE_DATA: "/data"
+    volumes:
+      - qnode1-data:/data
+
+  qnode2:
+    build: *qnode-build
+    container_name: uptime-qnode2
+    restart: unless-stopped
+    environment:
+      QNODE_ID: "2"
+      QNODE_LISTEN: "0.0.0.0:7001"
+      QNODE_CLIENT_LISTEN: "0.0.0.0:8001"
+      QNODE_PEERS: "1@qnode1:7001,3@qnode3:7001"
+      QNODE_DATA: "/data"
+    volumes:
+      - qnode2-data:/data
+
+  qnode3:
+    build: *qnode-build
+    container_name: uptime-qnode3
+    restart: unless-stopped
+    environment:
+      QNODE_ID: "3"
+      QNODE_LISTEN: "0.0.0.0:7001"
+      QNODE_CLIENT_LISTEN: "0.0.0.0:8001"
+      QNODE_PEERS: "1@qnode1:7001,2@qnode2:7001"
+      QNODE_DATA: "/data"
+    volumes:
+      - qnode3-data:/data
+
+  # Producers/consumers of the job path now use the queue (QUEUE_NODES merges
+  # into each service's existing environment; it switches them out of NATS mode).
+  scheduler:
+    environment:
+      QUEUE_NODES: "1@qnode1:8001,2@qnode2:8001,3@qnode3:8001"
+
+  checker_east:
+    environment:
+      QUEUE_NODES: "1@qnode1:8001,2@qnode2:8001,3@qnode3:8001"
+
+  checker_west:
+    environment:
+      QUEUE_NODES: "1@qnode1:8001,2@qnode2:8001,3@qnode3:8001"
+
+volumes:
+  qnode1-data:
+  qnode2-data:
+  qnode3-data:
