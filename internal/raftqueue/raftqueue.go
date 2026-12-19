@@ -30,9 +30,6 @@ var ErrNotLeader = errors.New("raftqueue: not the leader")
 // ErrTimeout is returned when a proposed command isn't committed in time.
 var ErrTimeout = errors.New("raftqueue: timed out waiting for commit")
 
-// proposeTimeout bounds how long a client waits for its command to commit+apply.
-const proposeTimeout = 3 * time.Second
-
 type cmdType uint8
 
 const (
@@ -62,9 +59,10 @@ type applyResult struct {
 
 // Service is the durable, replicated work queue.
 type Service struct {
-	r        *raft.Raft
-	leaseDur time.Duration
-	now      func() time.Time // overridable in tests
+	r              *raft.Raft
+	leaseDur       time.Duration
+	proposeTimeout time.Duration    // how long a client waits for commit+apply
+	now            func() time.Time // overridable in tests
 
 	mu      sync.Mutex
 	q       *queue.Queue
@@ -80,12 +78,13 @@ type Service struct {
 // calls Start on this service.
 func New(r *raft.Raft, leaseDur time.Duration) *Service {
 	s := &Service{
-		r:        r,
-		leaseDur: leaseDur,
-		now:      time.Now,
-		q:        queue.New(),
-		pending:  map[uint64]chan applyResult{},
-		stopCh:   make(chan struct{}),
+		r:              r,
+		leaseDur:       leaseDur,
+		proposeTimeout: 3 * time.Second,
+		now:            time.Now,
+		q:              queue.New(),
+		pending:        map[uint64]chan applyResult{},
+		stopCh:         make(chan struct{}),
 	}
 	r.SetApply(s.apply)
 	return s
@@ -160,7 +159,7 @@ func (s *Service) propose(c command) (applyResult, error) {
 	select {
 	case res := <-ch:
 		return res, nil
-	case <-time.After(proposeTimeout):
+	case <-time.After(s.proposeTimeout):
 		s.cancel(c.Req)
 		return applyResult{}, ErrTimeout
 	case <-s.stopCh:
