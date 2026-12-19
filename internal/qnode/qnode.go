@@ -9,6 +9,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"sync"
 	"time"
 
 	"github.com/saimuu1/uptime-monitor/internal/queue"
@@ -19,13 +20,14 @@ import (
 
 // Config describes one node in the cluster.
 type Config struct {
-	ID           raft.NodeID
-	Peers        map[raft.NodeID]string // peer id -> "host:port" (excludes self)
-	Listener     net.Listener           // this node's own bound listener
-	DataDir      string                 // where the raft log + state live
-	LeaseDur     time.Duration          // how long a leased job is held before redelivery
-	TickInterval time.Duration          // how often the leader drives lease expiry
-	Raft         raft.Config
+	ID             raft.NodeID
+	Peers          map[raft.NodeID]string // peer id -> "host:port" (excludes self)
+	Listener       net.Listener           // this node's raft (peer) listener
+	ClientListener net.Listener           // optional: listener for external queue clients
+	DataDir        string                 // where the raft log + state live
+	LeaseDur       time.Duration          // how long a leased job is held before redelivery
+	TickInterval   time.Duration          // how often the leader drives lease expiry
+	Raft           raft.Config
 }
 
 // Node is a running queue node.
@@ -33,6 +35,11 @@ type Node struct {
 	raft *raft.Raft
 	tr   *rafttcp.Transport
 	svc  *raftqueue.Service
+
+	clientLn    net.Listener
+	cmu         sync.Mutex
+	clientConns []net.Conn
+	closed      bool
 }
 
 // Start wires and starts the full stack. The caller provides an already-bound
@@ -59,7 +66,11 @@ func Start(cfg Config) (*Node, error) {
 	r.Start()
 	svc.Start(cfg.TickInterval)
 
-	return &Node{raft: r, tr: tr, svc: svc}, nil
+	n := &Node{raft: r, tr: tr, svc: svc, clientLn: cfg.ClientListener}
+	if n.clientLn != nil {
+		go n.acceptClients()
+	}
+	return n, nil
 }
 
 // Enqueue adds a job to the durable queue (idempotent by id). Works only on the
@@ -86,6 +97,19 @@ func (n *Node) IsLeader() bool {
 
 // Stop shuts the node down (simulating a crash, from the cluster's point of view).
 func (n *Node) Stop() {
+	n.cmu.Lock()
+	n.closed = true
+	conns := n.clientConns
+	n.clientConns = nil
+	ln := n.clientLn
+	n.cmu.Unlock()
+	if ln != nil {
+		ln.Close()
+	}
+	for _, c := range conns {
+		c.Close()
+	}
+
 	n.svc.Stop()
 	n.tr.Close()
 	n.raft.Stop()

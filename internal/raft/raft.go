@@ -264,6 +264,14 @@ func (r *Raft) Report() (State, uint64) {
 	return r.state, r.currentTerm
 }
 
+// LeaderID returns the node this one currently believes is the leader (0 if
+// unknown). Followers learn it from AppendEntries; the leader reports itself.
+func (r *Raft) LeaderID() NodeID {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.leaderID
+}
+
 // CommitIndex / LastApplied expose progress (tests/observability).
 func (r *Raft) CommitIndex() uint64 { r.mu.Lock(); defer r.mu.Unlock(); return r.commitIndex }
 func (r *Raft) LastApplied() uint64 { r.mu.Lock(); defer r.mu.Unlock(); return r.lastApplied }
