@@ -14,6 +14,7 @@
 package raftqueue
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"sync"
@@ -212,6 +213,34 @@ func (s *Service) tickLoop(interval time.Duration) {
 			return
 		case <-t.C:
 			_ = s.Tick() // only the leader's tick commits; followers no-op
+		}
+	}
+}
+
+// Handler processes one leased job. Returning nil acks the job (it's done);
+// returning an error leaves the job leased, so it is redelivered once its lease
+// expires — this is what makes delivery at-least-once even if a worker crashes
+// (a crash is just "never returned nil").
+type Handler func(queue.Job) error
+
+// RunWorker leases jobs and runs them through h until ctx is cancelled. It only
+// acks a job when h returns nil. (Simple polling: it leases on a fixed interval;
+// a production version would avoid proposing empty leases when idle.)
+func (s *Service) RunWorker(ctx context.Context, worker string, poll time.Duration, h Handler) {
+	t := time.NewTicker(poll)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			job, ok, err := s.Lease(worker)
+			if err != nil || !ok {
+				continue
+			}
+			if h(job) == nil {
+				_ = s.Ack(job.ID)
+			}
 		}
 	}
 }
