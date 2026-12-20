@@ -8,6 +8,7 @@
   <img alt="Go" src="https://img.shields.io/badge/Go-1.26-00ADD8?logo=go&logoColor=white">
   <img alt="Postgres" src="https://img.shields.io/badge/TimescaleDB-Postgres-4169E1?logo=postgresql&logoColor=white">
   <img alt="NATS" src="https://img.shields.io/badge/NATS-queue-27AAE1">
+  <img alt="Raft" src="https://img.shields.io/badge/Raft-from%20scratch-D33833">
   <img alt="Docker" src="https://img.shields.io/badge/Docker-compose-2496ED?logo=docker&logoColor=white">
   <img alt="Terraform" src="https://img.shields.io/badge/Terraform-IaC-7B42BC?logo=terraform&logoColor=white">
   <img alt="Deployed" src="https://img.shields.io/badge/deployed-Google%20Cloud-4285F4?logo=googlecloud&logoColor=white">
@@ -38,8 +39,9 @@ multi-user product with accounts, a live status page, and infrastructure-as-code
 then **deployed it to Google Cloud, where it runs 24/7 and emails real alerts.**
 This repo is that whole journey, in small, numbered commits: from a single
 process to a containerized, multi-region, production distributed system — and,
-most recently, a from-scratch Raft consensus engine built to remove its last
-single points of failure (see below).
+most recently, a **from-scratch Raft consensus engine** that now backs both the
+work queue and the evaluator, removing the system's last single points of failure
+(see below).
 
 ## What it does
 
@@ -78,6 +80,12 @@ flowchart LR
 
 Every service is a ~20 MB container built from one multi-stage Dockerfile, and the
 whole system comes up with a single `docker compose up`.
+
+The diagram above is the simple default. It also has two weak points — the NATS
+queue is at-most-once (a dropped message is gone) and the evaluator is a single
+process holding authoritative state. Both are now solved by an **opt-in
+Raft-replicated mode** that swaps the queue and the evaluator for 3-node clusters
+running on a from-scratch Raft engine — [see below](#going-deeper-a-raft-consensus-engine-from-scratch).
 
 ## Tech stack
 
@@ -165,20 +173,25 @@ why the trickiest behavior in the whole system is also the easiest to test.
 - **Shipping to production:** provisioning a cloud VM, opening firewalls, taming
   a memory-constrained build with swap, and running the redeploy loop
   (`git pull` → rebuild) — the difference between "works on my machine" and *live*.
+- **Consensus from first principles:** implementing Raft myself — leader election,
+  log replication, the Figure-8 commit rule, snapshots — and then the subtler part:
+  turning a replicated log into real services (leader-stamped time for determinism,
+  exactly-once-ish effects across failover, cluster-wide-unique request ids).
 
 ## Going deeper: a Raft consensus engine, from scratch
 
-The running system has one honest weak point: the **evaluator is a single
-process** holding authoritative state, and check delivery rides on **core NATS**
-(at-most-once — a dropped message is simply lost). Making the "fault-tolerant"
-story literally true means *owning* the hard part — replicated consensus —
-instead of delegating it to a library.
+The system started with two honest weak points: check delivery rode on **core
+NATS** (at-most-once — a dropped message is simply lost) and the **evaluator was a
+single process** holding authoritative state. Making the "fault-tolerant" story
+literally true meant *owning* the hard part — replicated consensus — instead of
+delegating it to a library.
 
 So [`internal/raft`](internal/raft) and [`internal/raftlog`](internal/raftlog)
 are a **from-scratch implementation of the Raft consensus algorithm** — no
-third-party consensus library. It's built and tested as a **standalone engine
-that is not yet wired into the running services**; integrating it is what will
-retire NATS and remove the single points of failure.
+third-party consensus library — and it now backs two things the system actually
+relies on.
+
+### The engine
 
 What's implemented and verified under fault injection:
 
@@ -197,23 +210,62 @@ What's implemented and verified under fault injection:
   `InstallSnapshot` path; a follower isolated until the leader compacts past it is
   caught up from a snapshot and converges.
 
-The entire suite runs clean under Go's race detector. Next steps for this track:
-a replicated **work queue** (at-least-once delivery) to replace NATS, then a
-**replicated evaluator** so the brain is no longer a single point of failure.
+The transport is hand-rolled too ([`internal/rafttcp`](internal/rafttcp):
+length-framed JSON over TCP, one cached connection per peer) — no gRPC. The entire
+suite runs clean under Go's race detector.
+
+### Where it's used
+
+The engine is wrapped as a generic **replicated state machine** (a pure,
+deterministic core → a Raft-log wrapper → a node that assembles raft + transport)
+and that pattern is reused for both roles:
+
+- **A durable work queue that replaces NATS** ([`internal/raftqueue`](internal/raftqueue),
+  [`internal/qnode`](internal/qnode)). The scheduler enqueues through the Raft log;
+  checkers lease jobs, run the check, and ack. A lease that expires is redelivered,
+  so delivery is **at-least-once** instead of NATS's lossy at-most-once; a
+  per-job id keeps redeliveries from being double-counted. A capstone test runs 3
+  real TCP nodes with workers on each, kills the leader mid-drain of 20 jobs, and
+  the survivors still finish **all 20 with zero lost** across the failover.
+- **A replicated evaluator with no single point of failure**
+  ([`internal/evalcore`](internal/evalcore), [`internal/rafteval`](internal/rafteval),
+  [`internal/enode`](internal/enode)). Incident state *is* the replicated state
+  machine: three evaluators hold identical state and any of them can be leader, so
+  killing the leader doesn't lose the brain. The determinism trap here is time — a
+  replica must never read its own clock inside the state machine, or replicas
+  diverge — so the **leader stamps the time into each log entry** (including the
+  periodic tick that drives incident expiry) and every replica applies that same
+  value. Alerts are effects only the leader performs, dispatched in commit order
+  with an ack protocol, so failover yields **effectively-once alerting** (the
+  irreducible "performed, then died before ack" window is absorbed by idempotent DB
+  writes). A capstone test commits an outage, crashes the leader, and the survivor
+  inherits the down state and fires the recovery alert exactly once.
+
+Both are proven **end-to-end across real processes over TCP**, under the race
+detector, through repeated leader kills. They ship as **opt-in deploy overlays**
+([`docker-compose.queue.yml`](deploy/docker-compose.queue.yml),
+[`docker-compose.evalcluster.yml`](deploy/docker-compose.evalcluster.yml)) layered
+on the base stack, so the switch from NATS + single evaluator to the
+Raft-replicated path is a non-breaking config change. (The public live demo above
+still runs the simpler single-process build; the replicated mode is a redeploy
+away.)
 
 ## Project layout
 
 | Path | Role |
 |---|---|
-| `cmd/scheduler` | owns the monitor list, publishes check jobs |
+| `cmd/scheduler` | owns the monitor list, publishes check jobs (NATS or the Raft queue) |
 | `cmd/checker` | stateless worker, one per region |
-| `cmd/evaluator` | consensus, incidents, alerts (the brain) |
+| `cmd/evaluator` | incidents + alerts — single-process, or a 3-node Raft cluster |
 | `cmd/web` | status page + accounts |
+| `cmd/qnode` | a node of the Raft-backed work queue |
 | `cmd/migrate` | applies embedded DB migrations |
 | `cmd/monitor` | the original v1 all-in-one binary |
 | `internal/evaluate` | pure consensus + flap-suppression engine (well-tested) |
 | `internal/check` · `alert` · `store` · `metrics` | checking, notifications, DB, Prometheus |
-| `internal/raft` · `raftlog` | from-scratch Raft consensus engine — standalone & tested, **not yet integrated** |
+| `internal/raft` · `raftlog` · `rafttcp` | from-scratch Raft consensus engine, log, and TCP transport |
+| `internal/queue` · `raftqueue` · `qnode` | pure work queue → Raft RSM → assembled node (replaces NATS) |
+| `internal/evalcore` · `rafteval` · `enode` | pure evaluator → Raft RSM → assembled node (replicated brain) |
 | `deploy/` | Docker, Terraform, and cloud deploy guides |
 | `migrations/` | goose SQL |
 
@@ -232,10 +284,12 @@ product and **shipped**:
   email alerts verified end-to-end. Ships as one `docker compose up`; see
   [`deploy/`](deploy/) for the cloud guides and Terraform.
 
-- **In progress:** wiring in the from-scratch **Raft engine** (above) to replace
-  NATS with at-least-once delivery and make the evaluator fault-tolerant. Other
-  next steps: a custom domain with HTTPS, request rate-limiting, and
-  GitHub-Actions auto-deploy on push.
+- **Systems-depth capstone:** a from-scratch **Raft consensus engine** (above),
+  now backing a durable at-least-once **work queue** (replacing NATS) and a
+  **replicated evaluator** (no single point of failure) — both proven end-to-end
+  over TCP under repeated leader kills, shipped as opt-in deploy overlays. Next
+  steps: cut the live deployment over to the replicated overlays, plus a custom
+  domain with HTTPS, request rate-limiting, and auto-deploy on push.
 
 ## License
 
