@@ -4,6 +4,10 @@ config.yaml
 # Build output
 /bin/
 /monitor
+/scheduler
+/checker
+/evaluator
+/qnode
 *.exe
 
 # Env
