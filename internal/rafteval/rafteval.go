@@ -8,21 +8,31 @@
 // periodic Tick. Raft commits it (replicating to a majority), then every node
 // applies it to its own copy of the core through the apply callback, so all
 // replicas compute the identical set of Effects. Only the leader actually
-// performs those effects (writes the DB, sends alerts); followers discard them
-// and just keep their state in lock-step.
+// performs those effects (writes the DB, sends alerts); followers keep their
+// state in lock-step, ready to take over.
 //
 // Time determinism: the leader stamps the current time into every command, and
 // every replica applies that same stamped time. A replica must never read its
 // own clock inside apply, or the replicas would diverge.
 //
+// Exactly-once-ish dispatch across failover. Naively gating dispatch on "am I
+// the leader right now" double-fires alerts when leadership flips at a committed
+// transition. Instead each effect-producing command gets a monotonic sequence
+// number, assigned deterministically inside apply, so every node agrees on it.
+// The leader performs batches in order and then records an AckDispatch(seq)
+// command; once that commits, every node prunes the acked batch and advances
+// lastAcked. On failover the new leader redispatches only batches past lastAcked.
+// The one irreducible window — a leader performs a side effect then dies before
+// its ack commits — becomes a rare *duplicate*, which idempotent DB writes
+// absorb. That's effectively-once; true exactly-once against an external world
+// (email) is impossible without idempotency on that side.
+//
 // Two mechanical constraints shape the code:
 //   - apply() is invoked by raft while it holds raft's own lock, so apply must
-//     never call back into raft (that would deadlock). Leadership is therefore
-//     read from a cached atomic flag kept current by the OnState callback, not
-//     by asking raft at apply time.
-//   - Effects do real I/O (database, email) which is far too slow to run under a
-//     lock in the apply path. apply only appends the effects to an in-memory
-//     outbox; a separate goroutine drains it and performs them outside any lock.
+//     never call back into raft. Leadership is read from a cached atomic flag
+//     kept current by the OnState callback, not by asking raft at apply time.
+//   - effects do real I/O (database, email), far too slow to run under a lock in
+//     the apply path, so a separate goroutine performs them outside any lock.
 package rafteval
 
 import (
@@ -51,20 +61,29 @@ type cmdType uint8
 const (
 	cmdResult cmdType = iota + 1
 	cmdTick
+	cmdAck // records that the leader has dispatched effects through Seq
 )
 
-// command is one evaluator input, serialized into a Raft log entry. Only the
-// input is replicated; the resulting Effects are recomputed on each node.
+// command is one entry in the Raft log. For Result/Tick only the input is
+// replicated; the resulting Effects are recomputed on each node. Ack carries the
+// highest dispatched sequence number.
 type command struct {
 	Type    cmdType              `json:"t"`
-	Req     uint64               `json:"q"` // request id, so the leader can wake its waiter on apply
-	NowNano int64                `json:"n"` // leader-stamped time
+	Req     uint64               `json:"q,omitempty"` // request id, to wake the proposing waiter on apply
+	NowNano int64                `json:"n,omitempty"` // leader-stamped time
+	Seq     uint64               `json:"s,omitempty"` // for cmdAck
 	Result  *message.CheckResult `json:"r,omitempty"`
 }
 
 // Perform executes one effect (write the DB, send the alert). It runs on the
 // leader only, outside any lock, one effect at a time in commit order.
 type Perform func(ctx context.Context, e evalcore.Effect)
+
+// batch is one committed command's effects, tagged with its sequence number.
+type batch struct {
+	seq uint64
+	fx  []evalcore.Effect
+}
 
 // Service is the replicated evaluator.
 type Service struct {
@@ -73,14 +92,21 @@ type Service struct {
 	now            func() time.Time // overridable in tests
 	proposeTimeout time.Duration
 	perform        Perform
+	ackEnabled     bool // false only in fault-injection tests: perform but skip the ack
 
 	isLeader atomic.Bool
 
 	mu      sync.Mutex
-	pending map[uint64]chan struct{}
+	cond    *sync.Cond
+	waiters map[uint64]chan struct{}
 	nextReq uint64
-	outbox  []evalcore.Effect // committed effects awaiting dispatch (leader only)
-	drained *sync.Cond
+
+	// Effect-dispatch bookkeeping.
+	queue            []batch // committed, unacked effect batches, seq-ascending
+	nextSeq          uint64  // replicated: seq assigned to the last effect batch
+	lastAcked        uint64  // replicated via cmdAck: highest dispatched+acked seq
+	performedThrough uint64  // LOCAL: highest seq this node has performed (leader only)
+	leaderActive     bool    // LOCAL: tracks the follower->leader edge
 
 	stopCh  chan struct{}
 	stopped bool
@@ -96,20 +122,30 @@ func New(r *raft.Raft, cfg evaluate.Config, certWarnDays int) *Service {
 		core:           evalcore.New(cfg, certWarnDays),
 		now:            time.Now,
 		proposeTimeout: 3 * time.Second,
-		pending:        map[uint64]chan struct{}{},
+		ackEnabled:     true,
+		waiters:        map[uint64]chan struct{}{},
 		stopCh:         make(chan struct{}),
 	}
-	s.drained = sync.NewCond(&s.mu)
+	s.cond = sync.NewCond(&s.mu)
 	r.SetApply(s.apply)
 	r.SetOnState(func(_ raft.NodeID, st raft.State, _ uint64) {
-		s.isLeader.Store(st == raft.Leader)
+		leader := st == raft.Leader
+		s.isLeader.Store(leader)
+		s.mu.Lock()
+		// On the follower->leader edge, rewind the local dispatch cursor to the
+		// last acked seq so this node redispatches every batch the previous
+		// leader may not have finished acking.
+		if leader && !s.leaderActive {
+			s.performedThrough = s.lastAcked
+		}
+		s.leaderActive = leader
+		s.cond.Broadcast()
+		s.mu.Unlock()
 	})
 	return s
 }
 
-// SetDispatcher registers the effect performer. Call before Start. With no
-// dispatcher the leader still computes effects but performs nothing (useful in
-// tests that only assert replicated state).
+// SetDispatcher registers the effect performer. Call before Start.
 func (s *Service) SetDispatcher(p Perform) { s.perform = p }
 
 // Seed registers a monitor's known starting state. It mutates local state
@@ -134,7 +170,7 @@ func (s *Service) Start(tickInterval time.Duration) {
 	}
 }
 
-// Stop halts the tick and dispatch loops (after draining already-queued effects).
+// Stop halts the tick and dispatch loops.
 func (s *Service) Stop() {
 	s.mu.Lock()
 	if s.stopped {
@@ -142,16 +178,16 @@ func (s *Service) Stop() {
 		return
 	}
 	s.stopped = true
-	s.drained.Broadcast()
+	s.cond.Broadcast()
 	s.mu.Unlock()
 	close(s.stopCh)
 	s.wg.Wait()
 }
 
-// apply runs on every node for each committed command. It mutates this node's
-// core and, on the leader, queues the resulting effects for dispatch and wakes
-// the proposing caller. Held locks: raft's (by the caller) then s.mu — never the
-// other way round, so it can't deadlock against propose.
+// apply runs on every node for each committed command, under raft's lock. It
+// mutates this node's core, assigns effect batches their sequence number, prunes
+// acked batches, and wakes the proposing caller. It locks s.mu (raft-lock ->
+// s.mu, never the other way) so it can't deadlock against propose.
 func (s *Service) apply(msg raft.ApplyMsg) {
 	if msg.Type != raftlog.EntryCommand {
 		return // skip election no-ops
@@ -160,27 +196,42 @@ func (s *Service) apply(msg raft.ApplyMsg) {
 	if err := json.Unmarshal(msg.Data, &c); err != nil {
 		return
 	}
-	now := time.Unix(0, c.NowNano)
 
 	s.mu.Lock()
-	var fx []evalcore.Effect
 	switch c.Type {
-	case cmdResult:
-		if c.Result != nil {
-			fx = s.core.ApplyResult(now, *c.Result)
+	case cmdResult, cmdTick:
+		now := time.Unix(0, c.NowNano)
+		var fx []evalcore.Effect
+		if c.Type == cmdResult {
+			if c.Result != nil {
+				fx = s.core.ApplyResult(now, *c.Result)
+			}
+		} else {
+			fx = s.core.Tick(now)
 		}
-	case cmdTick:
-		fx = s.core.Tick(now)
-	}
-	// Only the leader performs side effects. Followers compute them (the core
-	// call above) but throw them away.
-	if s.isLeader.Load() && len(fx) > 0 {
-		s.outbox = append(s.outbox, fx...)
-		s.drained.Signal()
-	}
-	if ch, ok := s.pending[c.Req]; ok {
-		delete(s.pending, c.Req)
-		close(ch)
+		if len(fx) > 0 {
+			s.nextSeq++
+			s.queue = append(s.queue, batch{seq: s.nextSeq, fx: fx})
+			s.cond.Broadcast() // wake the dispatch loop (it checks leadership itself)
+		}
+		if ch, ok := s.waiters[c.Req]; ok {
+			delete(s.waiters, c.Req)
+			close(ch)
+		}
+	case cmdAck:
+		if c.Seq > s.lastAcked {
+			s.lastAcked = c.Seq
+		}
+		if c.Seq > s.performedThrough {
+			s.performedThrough = c.Seq
+		}
+		i := 0
+		for i < len(s.queue) && s.queue[i].seq <= c.Seq {
+			i++
+		}
+		if i > 0 {
+			s.queue = append([]batch(nil), s.queue[i:]...)
+		}
 	}
 	s.mu.Unlock()
 }
@@ -194,7 +245,7 @@ func (s *Service) propose(c command) error {
 	s.nextReq++
 	c.Req = s.nextReq
 	ch := make(chan struct{})
-	s.pending[c.Req] = ch
+	s.waiters[c.Req] = ch
 	s.mu.Unlock()
 
 	data, err := json.Marshal(c)
@@ -220,7 +271,7 @@ func (s *Service) propose(c command) error {
 
 func (s *Service) cancel(req uint64) {
 	s.mu.Lock()
-	delete(s.pending, req)
+	delete(s.waiters, req)
 	s.mu.Unlock()
 }
 
@@ -251,30 +302,76 @@ func (s *Service) tickLoop(interval time.Duration) {
 	}
 }
 
-// dispatchLoop drains the outbox and performs effects outside any lock, in
-// commit order. Keeping I/O off the apply path means a slow database write or
-// email send never stalls raft replication.
+// dispatchLoop performs committed effect batches in sequence order, on the
+// leader only, outside any lock. After performing a batch it records an ack in
+// the Raft log so a future leader won't redispatch it. Keeping I/O off the apply
+// path means a slow database write or email send never stalls raft replication.
 func (s *Service) dispatchLoop() {
 	defer s.wg.Done()
 	for {
 		s.mu.Lock()
-		for len(s.outbox) == 0 && !s.stopped {
-			s.drained.Wait()
+		for !s.stopped && !(s.isLeader.Load() && s.hasWorkLocked()) {
+			s.cond.Wait()
 		}
-		if s.stopped && len(s.outbox) == 0 {
+		if s.stopped {
 			s.mu.Unlock()
 			return
 		}
-		batch := s.outbox
-		s.outbox = nil
+		b, ok := s.nextBatchLocked()
+		if !ok {
+			s.mu.Unlock()
+			continue
+		}
 		s.mu.Unlock()
 
-		for _, e := range batch {
+		for _, e := range b.fx {
 			if s.perform != nil {
 				s.perform(context.Background(), e)
 			}
 		}
+
+		s.mu.Lock()
+		if b.seq > s.performedThrough {
+			s.performedThrough = b.seq
+		}
+		ack := s.ackEnabled
+		s.mu.Unlock()
+
+		if ack {
+			s.proposeAck(b.seq)
+		}
 	}
+}
+
+// hasWorkLocked / nextBatchLocked find the lowest-seq batch this node has not yet
+// performed. Caller holds s.mu.
+func (s *Service) hasWorkLocked() bool {
+	for _, b := range s.queue {
+		if b.seq > s.performedThrough {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Service) nextBatchLocked() (batch, bool) {
+	for _, b := range s.queue {
+		if b.seq > s.performedThrough {
+			return b, true
+		}
+	}
+	return batch{}, false
+}
+
+// proposeAck records a dispatch ack in the log. Best-effort: if this node is no
+// longer the leader the propose is dropped, and the real leader will redispatch
+// and ack. It must not hold s.mu (it calls into raft).
+func (s *Service) proposeAck(seq uint64) {
+	data, err := json.Marshal(command{Type: cmdAck, Seq: seq})
+	if err != nil {
+		return
+	}
+	s.r.Propose(data)
 }
 
 // Up reports a monitor's last committed up-state on this node (for
@@ -287,3 +384,11 @@ func (s *Service) Up(monitorID int64) (up, ok bool) {
 
 // IsLeader reports whether this node currently believes it is the leader.
 func (s *Service) IsLeader() bool { return s.isLeader.Load() }
+
+// pendingDispatch reports how many committed effect batches are not yet acked
+// cluster-wide (for tests/observability).
+func (s *Service) pendingDispatch() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.queue)
+}

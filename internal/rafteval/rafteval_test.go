@@ -59,12 +59,16 @@ func (noopNet) SendInstallSnapshot(raft.NodeID, raft.NodeID, raft.InstallSnapsho
 	return raft.InstallSnapshotReply{}, errUnreachable
 }
 
+// fastConfig uses a wide-enough election window that a stable leader doesn't get
+// spuriously deposed under -race load (which would trigger a legitimate
+// at-least-once redispatch and break the "exactly once on a clean failover"
+// assertion). Induced failovers still complete well inside the tests' waits.
 func fastConfig() raft.Config {
 	return raft.Config{
-		ElectionTimeoutMin: 50 * time.Millisecond,
-		ElectionTimeoutMax: 100 * time.Millisecond,
-		HeartbeatInterval:  20 * time.Millisecond,
-		TickInterval:       5 * time.Millisecond,
+		ElectionTimeoutMin: 150 * time.Millisecond,
+		ElectionTimeoutMax: 300 * time.Millisecond,
+		HeartbeatInterval:  30 * time.Millisecond,
+		TickInterval:       10 * time.Millisecond,
 	}
 }
 
@@ -175,7 +179,7 @@ func (h *netHub) heal() {
 }
 func (h *netHub) stop() { h.mu.Lock(); h.down = true; h.mu.Unlock() }
 
-func makeCluster(t *testing.T, n int, tick time.Duration) (*netHub, []*raft.Raft, []*Service, []*recorder) {
+func makeCluster(t *testing.T, n int, tick time.Duration, ackEnabled bool) (*netHub, []*raft.Raft, []*Service, []*recorder) {
 	t.Helper()
 	hub := newHub()
 	ids := make([]raft.NodeID, n)
@@ -199,6 +203,7 @@ func makeCluster(t *testing.T, n int, tick time.Duration) (*netHub, []*raft.Raft
 		rc := &recorder{}
 		s := New(r, testCfg, 14)
 		s.proposeTimeout = 500 * time.Millisecond
+		s.ackEnabled = ackEnabled // set before Start: no concurrent reader yet
 		s.SetDispatcher(rc.perform)
 		hub.register(ids[i], r)
 		nodes = append(nodes, r)
@@ -277,11 +282,11 @@ func TestSingleNodeDownRecover(t *testing.T) {
 	if err := s.Tick(); err != nil {
 		t.Fatal(err)
 	}
-	if !waitFor(time.Second, func() bool { return countType[evalcore.OpenIncident](rc) == 1 }) {
-		t.Fatalf("expected 1 OpenIncident, got %d", countType[evalcore.OpenIncident](rc))
-	}
-	if countType[evalcore.SendAlert](rc) < 1 {
-		t.Fatal("expected a down alert")
+	if !waitFor(time.Second, func() bool {
+		return countType[evalcore.OpenIncident](rc) == 1 && countType[evalcore.SendAlert](rc) >= 1
+	}) {
+		t.Fatalf("expected 1 OpenIncident + a down alert, got %d / %d",
+			countType[evalcore.OpenIncident](rc), countType[evalcore.SendAlert](rc))
 	}
 	if up, _ := s.Up(1); up {
 		t.Fatal("monitor should be committed down")
@@ -308,7 +313,7 @@ func TestSingleNodeDownRecover(t *testing.T) {
 // committed through the leader shows up, identically, on every node's state
 // machine — so any node can take over.
 func TestReplicatedStateIdentical(t *testing.T) {
-	_, nodes, svcs, _ := makeCluster(t, 3, 30*time.Millisecond)
+	_, nodes, svcs, _ := makeCluster(t, 3, 30*time.Millisecond, true)
 	if !waitFor(3*time.Second, func() bool { return leaderSvc(nodes, svcs) != nil }) {
 		t.Fatal("no leader")
 	}
@@ -354,7 +359,7 @@ func TestReplicatedStateIdentical(t *testing.T) {
 // them: a single committed outage must produce exactly one OpenIncident across
 // the whole cluster, from the leader alone.
 func TestOnlyLeaderDispatches(t *testing.T) {
-	_, nodes, svcs, recs := makeCluster(t, 3, 30*time.Millisecond)
+	_, nodes, svcs, recs := makeCluster(t, 3, 30*time.Millisecond, true)
 	if !waitFor(3*time.Second, func() bool { return leaderSvc(nodes, svcs) != nil }) {
 		t.Fatal("no leader")
 	}
@@ -386,7 +391,7 @@ func TestOnlyLeaderDispatches(t *testing.T) {
 // survives that leader being killed — the new leader already holds the down
 // state (no SPOF) and can carry the monitor through to recovery.
 func TestSurvivesLeaderKill(t *testing.T) {
-	hub, nodes, svcs, recs := makeCluster(t, 3, 30*time.Millisecond)
+	hub, nodes, svcs, recs := makeCluster(t, 3, 30*time.Millisecond, true)
 	if !waitFor(3*time.Second, func() bool { return leaderSvc(nodes, svcs) != nil }) {
 		t.Fatal("no leader")
 	}
@@ -435,5 +440,97 @@ func TestSurvivesLeaderKill(t *testing.T) {
 		return countType[evalcore.ResolveIncident](recs[int(newLeader)-1]) >= 1
 	}) {
 		t.Fatal("new leader never dispatched the recovery")
+	}
+}
+
+// totalOpenIncidents sums OpenIncident dispatches across every node's recorder.
+func totalOpenIncidents(recs []*recorder) int {
+	n := 0
+	for _, rc := range recs {
+		n += countType[evalcore.OpenIncident](rc)
+	}
+	return n
+}
+
+// TestNoDuplicateDispatchOnCleanFailover is the Step-3 payoff: once an alert has
+// been dispatched AND its ack has committed, killing the leader must NOT cause
+// the new leader to re-send it. The incident is dispatched exactly once even
+// across a failover.
+func TestNoDuplicateDispatchOnCleanFailover(t *testing.T) {
+	hub, nodes, svcs, recs := makeCluster(t, 3, 30*time.Millisecond, true)
+	if !waitFor(3*time.Second, func() bool { return leaderSvc(nodes, svcs) != nil }) {
+		t.Fatal("no leader")
+	}
+
+	// Commit a Down and let it be dispatched + acked everywhere.
+	if !onLeader(nodes, svcs, 10*time.Second, func(s *Service) bool {
+		return s.ApplyResult(result(1, "r1", false, time.Now())) == nil
+	}) {
+		t.Fatal("down never committed")
+	}
+	if !waitFor(5*time.Second, func() bool { return totalOpenIncidents(recs) == 1 }) {
+		t.Fatalf("want exactly 1 incident dispatched, got %d", totalOpenIncidents(recs))
+	}
+	// Wait until every node has pruned all acked batches — i.e. the ack for the
+	// incident has committed cluster-wide, so a new leader has nothing to redo.
+	allAcked := func() bool {
+		for _, s := range svcs {
+			if s.pendingDispatch() != 0 {
+				return false
+			}
+		}
+		return true
+	}
+	if !waitFor(5*time.Second, allAcked) {
+		t.Fatal("dispatch acks never settled")
+	}
+
+	// Kill the leader; a new one must take over.
+	old := leaderNode(nodes)
+	hub.isolate(old)
+	if !waitFor(5*time.Second, func() bool { id := leaderNode(nodes); return id != 0 && id != old }) {
+		t.Fatal("no new leader after failover")
+	}
+
+	// Give the new leader ample time to (wrongly) redispatch, then assert it
+	// didn't: still exactly one incident across the whole cluster.
+	time.Sleep(500 * time.Millisecond)
+	if got := totalOpenIncidents(recs); got != 1 {
+		t.Fatalf("incident re-dispatched after a clean failover: total=%d, want 1", got)
+	}
+}
+
+// TestRedispatchWhenLeaderDiesBeforeAck exercises the other side of the
+// guarantee: if a leader performs a side effect but dies before its ack commits,
+// the effect is NOT silently lost — the new leader redelivers it. With acks
+// disabled cluster-wide, lastAcked never advances, so each new leader redoes the
+// unacked batch. This is the honest at-least-once floor that idempotent DB
+// writes turn into effectively-once.
+func TestRedispatchWhenLeaderDiesBeforeAck(t *testing.T) {
+	hub, nodes, svcs, recs := makeCluster(t, 3, 30*time.Millisecond, false) // acks disabled
+	if !waitFor(3*time.Second, func() bool { return leaderSvc(nodes, svcs) != nil }) {
+		t.Fatal("no leader")
+	}
+
+	if !onLeader(nodes, svcs, 10*time.Second, func(s *Service) bool {
+		return s.ApplyResult(result(1, "r1", false, time.Now())) == nil
+	}) {
+		t.Fatal("down never committed")
+	}
+	// The first leader performs it once.
+	if !waitFor(5*time.Second, func() bool { return totalOpenIncidents(recs) == 1 }) {
+		t.Fatalf("first dispatch never happened, got %d", totalOpenIncidents(recs))
+	}
+
+	// Kill that leader before any ack could have been recorded (there are none).
+	old := leaderNode(nodes)
+	hub.isolate(old)
+	if !waitFor(5*time.Second, func() bool { id := leaderNode(nodes); return id != 0 && id != old }) {
+		t.Fatal("no new leader")
+	}
+
+	// The new leader, finding the batch unacked, redelivers it.
+	if !waitFor(5*time.Second, func() bool { return totalOpenIncidents(recs) >= 2 }) {
+		t.Fatalf("unacked incident was not redelivered after failover, total=%d", totalOpenIncidents(recs))
 	}
 }
