@@ -65,9 +65,11 @@ type ResolveIncident struct {
 
 // SendAlert: deliver a notification. Event.To is intentionally left empty — the
 // recipient list and mute check depend on live account data and are resolved by
-// the caller at send time, so they stay fresh and out of the replicated state.
+// the caller at send time (keyed by MonitorID), so they stay fresh and out of
+// the replicated state.
 type SendAlert struct {
-	Event alert.Event
+	MonitorID int64
+	Event     alert.Event
 }
 
 func (StoreCheck) effect()      {}
@@ -218,7 +220,7 @@ func (c *Core) applySlow(fx []Effect, now time.Time, en *entry, r message.CheckR
 	}
 	en.slowAlerted = true
 	cause := fmt.Sprintf("%dms responses (over %dms) for %d checks", r.LatencyMs, r.SlowThresholdMs, en.slowStreak)
-	return append(fx, SendAlert{Event: alert.Event{
+	return append(fx, SendAlert{MonitorID: en.id, Event: alert.Event{
 		Monitor: en.name, URL: en.url, Kind: alert.Slow, Cause: cause, At: now,
 	}})
 }
@@ -240,7 +242,7 @@ func (c *Core) applyCert(fx []Effect, now time.Time, en *entry, expiry time.Time
 	}
 	en.certAlerted = true
 	cause := fmt.Sprintf("expires in %d days (%s)", daysLeft, expiry.Format("2006-01-02"))
-	return append(fx, SendAlert{Event: alert.Event{
+	return append(fx, SendAlert{MonitorID: en.id, Event: alert.Event{
 		Monitor: en.name, URL: en.url, Kind: alert.CertExpiring, Cause: cause, At: now,
 	}})
 }
@@ -251,7 +253,7 @@ func (c *Core) commit(fx []Effect, now time.Time, en *entry, ev evaluate.Event) 
 	case evaluate.Down:
 		en.incidentStart = now
 		fx = append(fx, OpenIncident{MonitorID: en.id, Cause: en.downCause})
-		fx = append(fx, SendAlert{Event: alert.Event{
+		fx = append(fx, SendAlert{MonitorID: en.id, Event: alert.Event{
 			Monitor: en.name, URL: en.url, Kind: alert.Down,
 			Region: en.lastRegion, Cause: en.downCause, At: now,
 		}})
@@ -262,7 +264,7 @@ func (c *Core) commit(fx []Effect, now time.Time, en *entry, ev evaluate.Event) 
 		}
 		en.incidentStart = time.Time{}
 		fx = append(fx, ResolveIncident{MonitorID: en.id})
-		fx = append(fx, SendAlert{Event: alert.Event{
+		fx = append(fx, SendAlert{MonitorID: en.id, Event: alert.Event{
 			Monitor: en.name, URL: en.url, Kind: alert.Recovered,
 			Region: en.lastRegion, At: now, Duration: downtime,
 		}})

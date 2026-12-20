@@ -1,9 +1,21 @@
-// Command evaluator is the single owner of check storage and incident state.
-// It subscribes to check results from every region, stores each one, and feeds
-// them into a per-monitor consensus engine (internal/evaluate). A monitor is
-// only declared down when a majority of regions agree AND the state holds long
-// enough to rule out flapping — at which point it opens/resolves an incident
-// and fires an alert. Run exactly one evaluator (it holds authoritative state).
+// Command evaluator owns check storage and incident state. It subscribes to
+// check results from every region, stores each one, and feeds them into a
+// per-monitor consensus engine (internal/evaluate). A monitor is only declared
+// down when a majority of regions agree AND the state holds long enough to rule
+// out flapping — at which point it opens/resolves an incident and fires an alert.
+//
+// It runs in one of two modes:
+//
+//   - Single-process (default): one evaluator holds authoritative in-memory
+//     state. Simple, but a single point of failure — if it dies, no incidents
+//     open/resolve until it's back.
+//
+//   - Replicated cluster (set EVAL_NODES): the incident/alert state becomes a
+//     Raft state machine (internal/rafteval) spread across a cluster of nodes
+//     (internal/enode). Whichever node is leader owns the state and fires
+//     alerts; if it dies another takes over with that state already in hand —
+//     no single point of failure. Configured via EVAL_NODES / EVAL_ID /
+//     EVAL_LISTEN / EVAL_DATA (see runCluster).
 package main
 
 import (
@@ -11,6 +23,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net"
+	"os"
 	"os/signal"
 	"strconv"
 	"sync"
@@ -21,10 +35,14 @@ import (
 
 	"github.com/saimuu1/uptime-monitor/internal/alert"
 	"github.com/saimuu1/uptime-monitor/internal/check"
+	"github.com/saimuu1/uptime-monitor/internal/enode"
 	"github.com/saimuu1/uptime-monitor/internal/env"
+	"github.com/saimuu1/uptime-monitor/internal/evalcore"
 	"github.com/saimuu1/uptime-monitor/internal/evaluate"
 	"github.com/saimuu1/uptime-monitor/internal/message"
 	"github.com/saimuu1/uptime-monitor/internal/metrics"
+	"github.com/saimuu1/uptime-monitor/internal/raft"
+	"github.com/saimuu1/uptime-monitor/internal/rafteval"
 	"github.com/saimuu1/uptime-monitor/internal/store"
 )
 
@@ -78,12 +96,21 @@ func main() {
 		log.Print("alerts: none configured, logging only")
 	}
 
+	cfg := evaluate.Config{Freshness: env.ConsensusFreshness(), Stability: env.ConsensusStability()}
+
+	// Replicated cluster mode: hand incident/alert state to a Raft cluster so the
+	// evaluator is no longer a single point of failure.
+	if nodes := os.Getenv("EVAL_NODES"); nodes != "" {
+		runCluster(ctx, nodes, st, notifiers, defaultTo, cfg, env.CertWarnDays())
+		return
+	}
+
 	e := &evaluator{
 		st:           st,
 		notifiers:    notifiers,
 		defaultTo:    defaultTo,
 		certWarnDays: env.CertWarnDays(),
-		cfg:          evaluate.Config{Freshness: env.ConsensusFreshness(), Stability: env.ConsensusStability()},
+		cfg:          cfg,
 		monitors:     make(map[int64]*entry),
 	}
 
@@ -318,4 +345,213 @@ func causeOf(r message.CheckResult) string {
 		return r.Error
 	}
 	return "unexpected status " + strconv.Itoa(r.StatusCode)
+}
+
+// --- replicated cluster mode ---
+
+// runCluster runs this process as one node of a replicated evaluator. Config:
+//
+//	EVAL_NODES   full cluster as "id@host:port,..." (every node, including self)
+//	EVAL_ID      this node's id (must appear in EVAL_NODES)
+//	EVAL_LISTEN  local bind address for raft peer traffic, e.g. 0.0.0.0:7010
+//	EVAL_DATA    data dir for the raft log/state (default ./eval-data-<id>)
+//
+// Every node subscribes to check results and submits them to its own local node;
+// only the leader's submission commits, replicates, and fires alerts. Results
+// arrive over NATS exactly as in single-process mode, so nothing upstream
+// changes.
+func runCluster(ctx context.Context, nodesSpec string, st *store.Store, notifiers []alert.Notifier, defaultTo string, cfg evaluate.Config, certWarnDays int) {
+	all, err := enode.ParseNodeAddrs(nodesSpec)
+	if err != nil {
+		log.Fatalf("EVAL_NODES: %v", err)
+	}
+	idU, err := strconv.ParseUint(os.Getenv("EVAL_ID"), 10, 64)
+	if err != nil || idU == 0 {
+		log.Fatalf("EVAL_ID must be a positive integer, got %q", os.Getenv("EVAL_ID"))
+	}
+	id := raft.NodeID(idU)
+	if _, ok := all[id]; !ok {
+		log.Fatalf("EVAL_ID %d is not listed in EVAL_NODES", id)
+	}
+	listen := os.Getenv("EVAL_LISTEN")
+	if listen == "" {
+		log.Fatal("EVAL_LISTEN is required (host:port)")
+	}
+	dataDir := os.Getenv("EVAL_DATA")
+	if dataDir == "" {
+		dataDir = fmt.Sprintf("./eval-data-%d", id)
+	}
+	peers := map[raft.NodeID]string{}
+	for pid, addr := range all {
+		if pid != id {
+			peers[pid] = addr
+		}
+	}
+
+	// Seed each node's state machine identically from the shared DB, before the
+	// raft log replays, so a restart mid-outage doesn't reopen a recorded incident.
+	monitors, err := st.EnabledMonitors(ctx)
+	if err != nil {
+		log.Fatalf("load monitors: %v", err)
+	}
+	seeds := make([]enode.Seed, 0, len(monitors))
+	for _, m := range monitors {
+		open, err := st.HasOpenIncident(ctx, m.ID)
+		if err != nil {
+			log.Printf("[%s] seed state: %v", m.Name, err)
+		}
+		seeds = append(seeds, enode.Seed{ID: m.ID, Name: m.Name, URL: m.URL, Open: open})
+	}
+
+	ln, err := net.Listen("tcp", listen)
+	if err != nil {
+		log.Fatalf("listen on %s: %v", listen, err)
+	}
+
+	d := &dispatcher{st: st, notifiers: notifiers, defaultTo: defaultTo}
+	node, err := enode.Start(enode.Config{
+		ID:           id,
+		Peers:        peers,
+		Listener:     ln,
+		DataDir:      dataDir,
+		TickInterval: time.Second,
+		Eval:         cfg,
+		CertWarnDays: certWarnDays,
+		Seeds:        seeds,
+		Dispatch:     d.perform,
+		Raft:         raft.DefaultConfig(),
+	})
+	if err != nil {
+		log.Fatalf("start evaluator node: %v", err)
+	}
+	log.Printf("evaluator cluster node %d up: listen=%s peers=%d seeded %d monitor(s) (freshness=%s stability=%s)",
+		id, listen, len(peers), len(seeds), cfg.Freshness, cfg.Stability)
+
+	nc, err := nats.Connect(env.NatsURL(), nats.Name(fmt.Sprintf("evaluator-%d", id)))
+	if err != nil {
+		log.Fatalf("nats: %v", err)
+	}
+	defer nc.Drain()
+
+	sub, err := nc.Subscribe(message.SubjectCheckResult, func(msg *nats.Msg) {
+		var r message.CheckResult
+		if err := json.Unmarshal(msg.Data, &r); err != nil {
+			log.Printf("bad result: %v", err)
+			return
+		}
+		// Submit to the local node. On a follower this returns ErrNotLeader, which
+		// is expected and harmless — the leader received the same message and will
+		// replicate it here.
+		if err := node.Submit(r); err != nil && err != rafteval.ErrNotLeader {
+			log.Printf("[%s] submit: %v", r.Name, err)
+		}
+	})
+	if err != nil {
+		log.Fatalf("subscribe: %v", err)
+	}
+	defer sub.Unsubscribe()
+
+	go metrics.Serve(ctx, env.MetricsAddr())
+
+	// Log role transitions so an operator can see who the leader is.
+	go func() {
+		t := time.NewTicker(2 * time.Second)
+		defer t.Stop()
+		last := ""
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				role := "follower"
+				if node.IsLeader() {
+					role = "leader"
+				}
+				if role != last {
+					log.Printf("evaluator node %d is now %s", id, role)
+					last = role
+				}
+			}
+		}
+	}()
+
+	<-ctx.Done()
+	node.Stop()
+	log.Print("evaluator cluster node shutdown complete")
+}
+
+// dispatcher performs the leader's committed effects: it turns each
+// evalcore.Effect into a database write or an alert. It runs only on the leader
+// (rafteval gates that) and is the one place the replicated decision logic
+// touches the outside world. DB writes are idempotent (see store.OpenIncident /
+// ResolveIncident) so a rare failover redelivery can't double-record an outage.
+type dispatcher struct {
+	st        *store.Store
+	notifiers []alert.Notifier
+	defaultTo string
+}
+
+func (d *dispatcher) perform(ctx context.Context, e evalcore.Effect) {
+	switch ef := e.(type) {
+	case evalcore.StoreCheck:
+		if err := d.st.InsertCheck(ctx, ef.MonitorID, ef.Region, ef.CheckedAt, ef.Result); err != nil {
+			log.Printf("[%d] store check: %v", ef.MonitorID, err)
+		}
+		metrics.ResultsProcessed.Inc()
+	case evalcore.SetCertExpiry:
+		if err := d.st.SetCertExpiry(ctx, ef.MonitorID, ef.Expiry); err != nil {
+			log.Printf("[%d] cert expiry: %v", ef.MonitorID, err)
+		}
+	case evalcore.OpenIncident:
+		if err := d.st.OpenIncident(ctx, ef.MonitorID, ef.Cause); err != nil {
+			log.Printf("[%d] open incident: %v", ef.MonitorID, err)
+		}
+		log.Printf("MONITOR DOWN  [%d] %s", ef.MonitorID, ef.Cause)
+		metrics.IncidentsOpened.Inc()
+	case evalcore.ResolveIncident:
+		if _, err := d.st.ResolveIncident(ctx, ef.MonitorID); err != nil {
+			log.Printf("[%d] resolve incident: %v", ef.MonitorID, err)
+		}
+		log.Printf("MONITOR RECOVERED  [%d]", ef.MonitorID)
+	case evalcore.SendAlert:
+		d.sendAlert(ctx, ef.MonitorID, ef.Event)
+	}
+}
+
+// sendAlert resolves recipients and the mute state at send time (fresh, not
+// replicated) and delivers to every notifier, mirroring the single-process path.
+func (d *dispatcher) sendAlert(ctx context.Context, monitorID int64, ev alert.Event) {
+	if muted, err := d.st.IsMuted(ctx, monitorID); err != nil {
+		log.Printf("[%s] mute check: %v", ev.Monitor, err)
+	} else if muted {
+		log.Printf("[%s] %s alert suppressed (muted)", ev.Monitor, ev.Kind)
+		return
+	}
+	to, err := d.st.AlertRecipients(ctx, monitorID)
+	if err != nil {
+		log.Printf("recipients for monitor %d: %v", monitorID, err)
+	}
+	ev.To = alert.Recipients(to, d.defaultTo)
+	metrics.AlertsSent.WithLabelValues(metricKind(ev.Kind)).Inc()
+	for _, n := range d.notifiers {
+		if err := n.Send(ctx, ev); err != nil {
+			log.Printf("[%s] alert: %v", ev.Monitor, err)
+		}
+	}
+}
+
+// metricKind maps an alert kind to the AlertsSent metric label used elsewhere.
+func metricKind(k alert.Kind) string {
+	switch k {
+	case alert.Down:
+		return "down"
+	case alert.Recovered:
+		return "recovered"
+	case alert.Slow:
+		return "slow"
+	case alert.CertExpiring:
+		return "cert"
+	default:
+		return "other"
+	}
 }

@@ -362,9 +362,16 @@ func (s *Store) HasOpenIncident(ctx context.Context, monitorID int64) (bool, err
 	return exists, err
 }
 
-// OpenIncident records the start of an outage.
+// OpenIncident records the start of an outage. It is idempotent: if an incident
+// is already open for this monitor it does nothing, so a replicated evaluator
+// that redelivers an "open" effect after a failover (see internal/rafteval)
+// can't create a second open incident for the same outage.
 func (s *Store) OpenIncident(ctx context.Context, monitorID int64, cause string) error {
-	const q = `INSERT INTO incidents (monitor_id, started_at, cause) VALUES ($1, $2, $3)`
+	const q = `
+		INSERT INTO incidents (monitor_id, started_at, cause)
+		SELECT $1, $2, $3
+		WHERE NOT EXISTS (
+			SELECT 1 FROM incidents WHERE monitor_id = $1 AND resolved_at IS NULL)`
 	_, err := s.pool.Exec(ctx, q, monitorID, time.Now(), cause)
 	if err != nil {
 		return fmt.Errorf("open incident: %w", err)

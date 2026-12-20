@@ -1,0 +1,81 @@
+# Opt-in overlay: run the evaluator as a replicated 3-node Raft cluster instead
+# of a single process, so it is no longer a single point of failure. Incident /
+# alert state becomes a Raft state machine (internal/rafteval): whichever node is
+# leader owns the state and fires alerts, and if it dies another takes over with
+# that state already in hand.
+#
+# Use it alongside the base compose:
+#   docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.evalcluster.yml up -d --build
+#
+# Without this file the evaluator runs as one process exactly as before. Results
+# still arrive over NATS: all three nodes subscribe, each submits to its own
+# local node, and only the leader's submission commits + alerts. Each node keeps
+# its raft log on a named volume (so state survives restarts) and talks to its
+# peers on port 7010.
+#
+# Composable with docker-compose.queue.yml (Goal 1's work queue) — they touch
+# different services.
+
+x-eval-build: &eval-build
+  context: ..
+  dockerfile: deploy/Dockerfile
+  args:
+    SERVICE: evaluator
+
+# Shared environment for every evaluator node. EVAL_ID is set per service.
+x-eval-env: &eval-env
+  DATABASE_URL: postgres://uptime:uptime@db:5432/uptime?sslmode=disable
+  NATS_URL: nats://nats:4222
+  ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-}
+  SMTP_HOST: ${SMTP_HOST:-}
+  SMTP_PORT: ${SMTP_PORT:-587}
+  SMTP_USER: ${SMTP_USER:-}
+  SMTP_PASS: ${SMTP_PASS:-}
+  SMTP_FROM: ${SMTP_FROM:-}
+  EVAL_NODES: "1@evaluator:7010,2@evaluator2:7010,3@evaluator3:7010"
+  EVAL_LISTEN: "0.0.0.0:7010"
+  EVAL_DATA: "/data"
+
+x-eval-deps: &eval-deps
+  db: { condition: service_healthy }
+  nats: { condition: service_healthy }
+  migrate: { condition: service_completed_successfully }
+
+services:
+  # Node 1 is the base compose's existing evaluator service, now joined to the
+  # cluster (EVAL_* merges into its environment).
+  evaluator:
+    environment:
+      EVAL_NODES: "1@evaluator:7010,2@evaluator2:7010,3@evaluator3:7010"
+      EVAL_LISTEN: "0.0.0.0:7010"
+      EVAL_DATA: "/data"
+      EVAL_ID: "1"
+    volumes:
+      - eval1-data:/data
+
+  evaluator2:
+    build: *eval-build
+    container_name: uptime-evaluator2
+    restart: unless-stopped
+    environment:
+      <<: *eval-env
+      EVAL_ID: "2"
+    depends_on: *eval-deps
+    volumes:
+      - eval2-data:/data
+
+  evaluator3:
+    build: *eval-build
+    container_name: uptime-evaluator3
+    restart: unless-stopped
+    environment:
+      <<: *eval-env
+      EVAL_ID: "3"
+    depends_on: *eval-deps
+    volumes:
+      - eval3-data:/data
+
+volumes:
+  eval1-data:
+  eval2-data:
+  eval3-data:
