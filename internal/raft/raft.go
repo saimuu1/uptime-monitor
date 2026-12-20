@@ -272,6 +272,9 @@ func (r *Raft) LeaderID() NodeID {
 	return r.leaderID
 }
 
+// ID returns this node's identifier. It never changes, so no lock is needed.
+func (r *Raft) ID() NodeID { return r.id }
+
 // CommitIndex / LastApplied expose progress (tests/observability).
 func (r *Raft) CommitIndex() uint64 { r.mu.Lock(); defer r.mu.Unlock(); return r.commitIndex }
 func (r *Raft) LastApplied() uint64 { r.mu.Lock(); defer r.mu.Unlock(); return r.lastApplied }

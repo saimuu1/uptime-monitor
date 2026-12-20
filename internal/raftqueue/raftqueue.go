@@ -65,6 +65,8 @@ type Service struct {
 	proposeTimeout time.Duration    // how long a client waits for commit+apply
 	now            func() time.Time // overridable in tests
 
+	reqBase uint64 // high bits = node id, so request ids are unique cluster-wide
+
 	mu      sync.Mutex
 	q       *queue.Queue
 	pending map[uint64]chan applyResult
@@ -83,6 +85,7 @@ func New(r *raft.Raft, leaseDur time.Duration) *Service {
 		leaseDur:       leaseDur,
 		proposeTimeout: 3 * time.Second,
 		now:            time.Now,
+		reqBase:        uint64(r.ID()) << 48, // namespace request ids by node
 		q:              queue.New(),
 		pending:        map[uint64]chan applyResult{},
 		stopCh:         make(chan struct{}),
@@ -143,7 +146,7 @@ func (s *Service) apply(msg raft.ApplyMsg) {
 func (s *Service) propose(c command) (applyResult, error) {
 	s.mu.Lock()
 	s.nextReq++
-	c.Req = s.nextReq
+	c.Req = s.reqBase | s.nextReq
 	ch := make(chan applyResult, 1)
 	s.pending[c.Req] = ch
 	s.mu.Unlock()

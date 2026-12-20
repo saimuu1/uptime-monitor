@@ -96,6 +96,8 @@ type Service struct {
 
 	isLeader atomic.Bool
 
+	reqBase uint64 // high bits = node id, so request ids are unique cluster-wide
+
 	mu      sync.Mutex
 	cond    *sync.Cond
 	waiters map[uint64]chan struct{}
@@ -123,6 +125,7 @@ func New(r *raft.Raft, cfg evaluate.Config, certWarnDays int) *Service {
 		now:            time.Now,
 		proposeTimeout: 3 * time.Second,
 		ackEnabled:     true,
+		reqBase:        uint64(r.ID()) << 48, // namespace request ids by node
 		waiters:        map[uint64]chan struct{}{},
 		stopCh:         make(chan struct{}),
 	}
@@ -243,7 +246,7 @@ func (s *Service) apply(msg raft.ApplyMsg) {
 func (s *Service) propose(c command) error {
 	s.mu.Lock()
 	s.nextReq++
-	c.Req = s.nextReq
+	c.Req = s.reqBase | s.nextReq
 	ch := make(chan struct{})
 	s.waiters[c.Req] = ch
 	s.mu.Unlock()
